@@ -5,6 +5,7 @@
 //! Junto con las celdas sale dónde cae cada cosa, para el mouse.
 
 use crate::estado::{Entrada, Estado, LookInfo, Renglon, Seccion, Sub, Tipo, columnas, herramientas};
+use crate::help::{self, Help, Ink};
 use disco::look::Look;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -21,8 +22,21 @@ const COL_W: u16 = (W - 6) / 2;
 const COL_X: [u16; 2] = [2, 2 + COL_W + 2];
 /// Ancho de una página a una sola columna.
 const FULL_W: u16 = W - 4;
-/// Renglones de la página de looks por columna.
+/// Renglones mínimos de la página de apariencia.
 const LOOKS_ROWS: usize = 9;
+/// La página de apariencia: tres columnas (diseño, paleta, uso y combinaciones).
+const AP_W: u16 = 28;
+const AP_X: [u16; 3] = [2, 2 + AP_W + 2, 2 + 2 * (AP_W + 2)];
+
+const TECLAS: &[(&str, &str, &str)] = &[
+    ("↑ ↓ ← →", "elegir (o h j k l, o pasar el ratón)", "pick (or h j k l, or hover)"),
+    ("enter", "abrir; en un valor, cambiarlo con ← → (o clic)", "open; on a value, change it with ← → (or click)"),
+    ("g  G", "a los extremos (o inicio y fin) · re pág y av pág", "to the ends (or home and end) · page up and down"),
+    ("tab", "la otra columna", "the other column"),
+    ("rueda|wheel", "encima de un valor, lo cambia", "over a value, changes it"),
+    ("esc", "dejar el valor, regresar o cerrar (o clic derecho)", "leave the value, go back or close (or right click)"),
+    ("?  F1", "esta ayuda", "this help"),
+];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Zona {
@@ -52,7 +66,8 @@ pub enum Hit {
     /// un botón (entrada, cuál)
     Boton(usize, usize),
     Herr(usize),
-    Look(usize),
+    /// la página de apariencia: (columna, índice)
+    Ap(usize, usize),
     Volver,
 }
 
@@ -62,12 +77,18 @@ pub struct Area {
 }
 
 pub struct Ui {
+    pub help: Help,
     pub estado: Estado,
     pub looks: Vec<LookInfo>,
     pub pagina: Pagina,
     pub zona: Zona,
     pub idx: usize,
-    pub look_idx: usize,
+    /// la página de apariencia: la columna elegida y lo elegido en cada una
+    pub ap_col: usize,
+    pub ap_idx: [usize; 3],
+    pub paletas: Vec<LookInfo>,
+    pub usos: Vec<(String, String)>,
+    pub combos: Vec<(String, String)>,
     /// la página de un submenú, y el renglón elegido en ella
     pub sub: Option<Sub>,
     pub sub_idx: usize,
@@ -86,19 +107,38 @@ fn alto_columna(secs: &[Seccion]) -> u16 {
     secs.iter().map(|s| s.renglones.len() as u16 + 2).sum::<u16>().saturating_sub(1)
 }
 
-/// El alto del cuerpo (lo mismo en todas las páginas, para que el panel no brinque).
-fn alto_cuerpo(cols: &[Vec<Seccion>; 2]) -> u16 {
-    alto_columna(&cols[0]).max(alto_columna(&cols[1])).max(LOOKS_ROWS as u16 + 2)
+/// El alto del cuerpo (lo mismo en todas las páginas, para que el panel no
+/// brinque), salvo que una página no quepa ni en dos columnas (maceta): crece.
+fn alto_cuerpo(cols: &[Vec<Seccion>; 2], sub: Option<&Sub>) -> u16 {
+    let base = alto_columna(&cols[0]).max(alto_columna(&cols[1])).max(LOOKS_ROWS as u16 + 2);
+    let Some(sub) = sub else { return base };
+    let mut filas = base as usize - 1;
+    while dos_columnas(sub, filas) && alto_entradas(&sub.entradas[corte(sub, filas)..], true) > filas {
+        filas += 1;
+    }
+    filas as u16 + 1
 }
 
-pub fn alto(e: &Estado) -> u16 {
+/// En una página a dos columnas: el índice de la primera entrada de la segunda.
+pub fn corte(sub: &Sub, filas: usize) -> usize {
+    let mut y = 0;
+    for (i, e) in sub.entradas.iter().enumerate() {
+        y += alto_entradas(std::slice::from_ref(e), true);
+        if y > filas {
+            return i;
+        }
+    }
+    sub.entradas.len()
+}
+
+fn alto(e: &Estado, sub: Option<&Sub>) -> u16 {
     // borde, cabecera, línea, aire, cuerpo, aire, herramientas, borde
-    1 + HEAD + 1 + 1 + alto_cuerpo(&columnas(e)) + 1 + 1 + 1
+    1 + HEAD + 1 + 1 + alto_cuerpo(&columnas(e), sub) + 1 + 1 + 1
 }
 
 /// Cuántos renglones caben en una columna de una página (debajo del título).
-pub fn renglones_pagina(e: &Estado) -> usize {
-    (alto_cuerpo(&columnas(e)) - 1) as usize
+pub fn renglones_pagina(e: &Estado, sub: Option<&Sub>) -> usize {
+    (alto_cuerpo(&columnas(e), sub) - 1) as usize
 }
 
 /// ¿La página va a dos columnas? (si no cabe en una)
@@ -146,7 +186,7 @@ impl Ui {
     pub fn render(&self, look: &Look) -> (Buffer, Vec<Area>, Rect) {
         let t = look.theme;
         let cols = columnas(&self.estado);
-        let h = alto(&self.estado);
+        let h = alto(&self.estado, self.sub.as_ref());
         let area = Rect::new(0, 0, W, h);
         let mut buf = Buffer::empty(area);
         buf.set_style(area, Style::new().bg(t.base).fg(t.fg));
@@ -154,6 +194,7 @@ impl Ui {
         look.block(false)
             .title(format!(" discada · {maquina} ").fg(t.muted))
             .title_bottom(format!(" {} ", self.ayuda()).fg(if self.editando { t.accent } else { t.muted }))
+            .title_bottom(ratatui::text::Line::from(format!(" {} ", if self.help.open { self.l("esc cerrar", "esc close") } else { self.l("? ayuda", "? help") }).fg(t.muted)).right_aligned())
             .render(area, &mut buf);
         let mut areas = Vec::new();
         let muted = Style::new().fg(t.muted);
@@ -164,8 +205,16 @@ impl Ui {
         let ancho = (W - x0 - 2) as usize;
         let actual = self.estado.get("look").unwrap_or("?");
         let info = self.looks.iter().find(|l| l.nombre == actual);
-        put(&mut buf, x0, 2, &look.tx(self.l("look", "look")), muted);
-        put(&mut buf, x0, 3, actual, Style::new().fg(t.primary).add_modifier(Modifier::BOLD));
+        put(&mut buf, x0, 2, &look.tx(self.l("diseño · paleta · uso", "design · palette · use")), muted);
+        // el diseño, y junto la paleta y la forma de uso (si no son las de siempre)
+        let mut linea = actual.to_string();
+        if let Some(p) = self.estado.get("paleta").filter(|p| *p != "look") {
+            linea.push_str(&format!(" · {p}"));
+        }
+        if let Some(u) = self.estado.get("uso") {
+            linea.push_str(&format!(" · {u}"));
+        }
+        put(&mut buf, x0, 3, &trunc(&linea, ancho.saturating_sub(12)), Style::new().fg(t.primary).add_modifier(Modifier::BOLD));
         if let Some(i) = info {
             put(&mut buf, x0, 4, &trunc(&i.about, ancho), muted);
             let mut x = x0;
@@ -205,7 +254,7 @@ impl Ui {
         }
 
         // ── herramientas ──
-        let y_herr = y_body + alto_cuerpo(&cols) + 1;
+        let y_herr = y_body + alto_cuerpo(&cols, self.sub.as_ref()) + 1;
         let mut x = 2;
         for (i, (nombre, _)) in herramientas(&self.estado).iter().enumerate() {
             let txt = format!(" {} ", look.tx(nombre));
@@ -215,6 +264,16 @@ impl Ui {
             put(&mut buf, x, y_herr, &txt, st);
             areas.push(Area { r: Rect::new(x, y_herr, w, 1), hit: Hit::Herr(i) });
             x += w + 1;
+        }
+        if self.help.open {
+            // en medio del cuerpo: la miniatura se pinta encima de las celdas
+            let keys = help::rows(TECLAS, self.estado.es());
+            let (kw, kh) = help::fit(&keys, W - 10, h.saturating_sub(y_line + 4));
+            let r = Rect::new((W - kw - 4) / 2, y_line + 1 + (h - y_line - 2).saturating_sub(kh + 2) / 2, kw + 4, kh + 2);
+            let ink = Ink { key: Style::new().fg(t.primary).add_modifier(Modifier::BOLD), text: Style::new().fg(t.fg), dim: Style::new().fg(t.muted) };
+            let marco = look.block(true).title(format!(" {} ", look.tx(self.l("teclas", "keys"))).fg(t.primary).add_modifier(Modifier::BOLD)).style(Style::new().bg(t.base).fg(t.fg));
+            self.help.boxed(&mut buf, r, marco, &keys, ink);
+            areas.clear();
         }
         (buf, areas, thumb)
     }
@@ -317,39 +376,92 @@ impl Ui {
         }
     }
 
+    /// Lo de la tercera columna: las formas de uso, las combinaciones y
+    /// «guardar la de ahora». (qué es, nombre, descripción)
+    pub fn col_uso(&self) -> Vec<(ApCosa, String, String)> {
+        let mut v: Vec<(ApCosa, String, String)> = self.usos.iter().map(|(n, d)| (ApCosa::Uso, n.clone(), d.clone())).collect();
+        v.extend(self.combos.iter().map(|(n, d)| (ApCosa::Combo, n.clone(), d.clone())));
+        v.push((ApCosa::Guardar, self.l("＋ guardar la de ahora", "＋ save the current one").into(), self.l("diseño · paleta · uso, con nombre", "design · palette · use, named").into()));
+        v
+    }
+
+    /// Cuántas hay en la columna `c` de la página de apariencia.
+    pub fn ap_len(&self, c: usize) -> usize {
+        match c {
+            0 => self.looks.len(),
+            1 => self.paletas.len(),
+            _ => self.col_uso().len(),
+        }
+    }
+
+    /// La página de apariencia: diseño | paleta | forma de uso y combinaciones.
+    /// Arriba, lo que dice lo elegido.
     fn pagina_looks(&self, buf: &mut Buffer, areas: &mut Vec<Area>, look: &Look, y0: u16) {
         let t = look.theme;
-        self.titulo(buf, areas, look, y0, "looks", "");
-        let actual = self.estado.get("look").unwrap_or("");
+        let usos = self.col_uso();
+        let i = self.ap_idx[self.ap_col];
+        let nota = match self.ap_col {
+            0 => self.looks.get(i).map(|l| l.about.clone()),
+            1 => self.paletas.get(i).map(|l| l.about.clone()),
+            _ => usos.get(i).map(|u| u.2.clone()),
+        }
+        .unwrap_or_default();
+        self.titulo(buf, areas, look, y0, self.l("apariencia", "appearance"), &nota);
         let (sel_st, marca) = look.sel(true);
-        for (i, l) in self.looks.iter().enumerate() {
-            let (c, row) = (i / LOOKS_ROWS, i % LOOKS_ROWS);
-            if c > 1 {
-                break;
+        let filas = renglones_pagina(&self.estado, self.sub.as_ref()).saturating_sub(2).max(3);
+        let actual = |k: &str| self.estado.get(k).unwrap_or("").to_string();
+        let cabezas = [self.l("diseño", "design"), self.l("paleta", "palette"), self.l("uso · combinaciones", "use · combinations")];
+        for c in 0..3 {
+            let x0 = AP_X[c];
+            let activa = c == self.ap_col;
+            put(buf, x0, y0 + 1, &look.tx(cabezas[c]), Style::new().fg(if activa { t.primary } else { t.muted }).add_modifier(Modifier::BOLD));
+            let mut renglones: Vec<Fila> = Vec::new();
+            match c {
+                0 => renglones.extend(self.looks.iter().map(|l| (l.nombre.clone(), l.nombre == actual("look"), l.muestra.clone()))),
+                1 => renglones.extend(self.paletas.iter().map(|l| {
+                    let nombre = if l.nombre == "look" { self.l("la de cada diseño", "each design's own").to_string() } else { l.nombre.clone() };
+                    (nombre, l.nombre == actual("paleta"), l.muestra.clone())
+                })),
+                _ => renglones.extend(usos.iter().map(|(k, n, _)| {
+                    let es = match k {
+                        ApCosa::Uso => *n == actual("uso"),
+                        ApCosa::Combo => *n == actual("combo"),
+                        ApCosa::Guardar => false,
+                    };
+                    (n.clone(), es, Vec::new())
+                })),
             }
-            let (x0, y) = (COL_X[c], y0 + 1 + row as u16);
-            let fila = Rect::new(x0, y, COL_W, 1);
-            let elegido = i == self.look_idx;
-            let mut st = Style::new().fg(t.fg);
-            if elegido {
-                buf.set_style(fila, sel_st);
-                st = sel_st;
-                put(buf, x0, y, marca, sel_st);
-            }
-            if l.nombre == actual {
-                put(buf, x0 + 1, y, "●", Style::new().fg(t.primary));
-            }
-            put(buf, x0 + 3, y, &trunc(&l.nombre, 13), st.add_modifier(Modifier::BOLD));
-            let sx = x0 + 17;
-            if l.muestra.is_empty() {
-                put(buf, sx, y, "░░░░░░░", Style::new().fg(t.border));
-            } else {
-                for (k, c) in l.muestra.iter().take(7).enumerate() {
-                    buf.set_string(sx + k as u16, y, " ", Style::new().bg(Color::Rgb(c.0, c.1, c.2)));
+            let sel = self.ap_idx[c];
+            // si no caben, la ventana sigue a lo elegido
+            let desde = sel.saturating_sub(filas.saturating_sub(1)).min(renglones.len().saturating_sub(filas));
+            for (k, (nombre, es_actual, muestra)) in renglones.iter().enumerate().skip(desde).take(filas) {
+                let y = y0 + 2 + (k - desde) as u16;
+                let fila = Rect::new(x0, y, AP_W, 1);
+                let elegido = activa && k == sel;
+                let mut st = Style::new().fg(t.fg);
+                if elegido {
+                    buf.set_style(fila, sel_st);
+                    st = sel_st;
+                    put(buf, x0, y, marca, sel_st);
+                } else if k == sel {
+                    // lo elegido en las otras columnas: tenue
+                    put(buf, x0, y, "›", Style::new().fg(t.muted));
                 }
+                if *es_actual {
+                    put(buf, x0 + 1, y, "●", Style::new().fg(t.primary));
+                }
+                let combo = c == 2 && k >= self.usos.len() && k + 1 < renglones.len();
+                let txt = if combo { format!("󰉦 {nombre}") } else { nombre.clone() };
+                let ancho = if muestra.is_empty() { AP_W as usize - 3 } else { AP_W as usize - 12 };
+                put(buf, x0 + 3, y, &trunc(&txt, ancho), st.add_modifier(Modifier::BOLD));
+                for (m, col) in muestra.iter().take(7).enumerate() {
+                    buf.set_string(x0 + AP_W - 8 + m as u16, y, " ", Style::new().bg(Color::Rgb(col.0, col.1, col.2)));
+                }
+                areas.push(Area { r: fila, hit: Hit::Ap(c, k) });
             }
-            put(buf, sx + 9, y, &trunc(&l.about, (COL_W - 27) as usize), if elegido { sel_st } else { Style::new().fg(t.muted) });
-            areas.push(Area { r: fila, hit: Hit::Look(i) });
+            // en qué parte de la columna vas
+            let n = format!("{}/{}", (sel + 1).min(renglones.len()), renglones.len());
+            put(buf, x0 + AP_W - 1 - n.chars().count() as u16, y0 + 1, &n, Style::new().fg(t.muted));
         }
     }
 
@@ -357,7 +469,7 @@ impl Ui {
     fn pagina_sub(&self, buf: &mut Buffer, areas: &mut Vec<Area>, look: &Look, y0: u16) {
         let Some(sub) = &self.sub else { return };
         self.titulo(buf, areas, look, y0, &sub.titulo, &sub.nota);
-        let filas = renglones_pagina(&self.estado);
+        let filas = renglones_pagina(&self.estado, self.sub.as_ref());
         let dos = dos_columnas(sub, filas);
         let w = if dos { COL_W } else { FULL_W };
         let (mut c, mut y) = (0usize, y0 + 1);
@@ -432,3 +544,14 @@ fn negativo(look: &Look) -> Style {
     let (sel_st, _) = look.sel(true);
     if matches!(sel_st.bg, Some(c) if c == t.fg || c == t.primary) { Style::new().bg(t.base).fg(t.fg) } else { Style::new().bg(t.fg).fg(t.base) }
 }
+
+/// Qué es una fila de la tercera columna de la página de apariencia.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ApCosa {
+    Uso,
+    Combo,
+    Guardar,
+}
+
+/// Una fila de la página de apariencia: nombre, ¿es la de ahora?, muestra de colores.
+type Fila = (String, bool, Vec<(u8, u8, u8)>);

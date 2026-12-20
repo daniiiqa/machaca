@@ -13,7 +13,7 @@ abajo         grabador, tu semana, atajos, editar config, audio y red, actualiza
 ```
 
 - ↑↓←→ / hjkl elegir · Enter abre, prende/apaga, o edita un valor (editando: ←→
-  lo cambian, Enter o Esc listo) · Esc cerrar
+  lo cambian, Enter o Esc listo) · `?` las teclas · Esc cerrar
 - clic en ‹ ›, o la rueda del mouse sobre un renglón, también cambian el valor
 - `machaca` otra vez, o un clic fuera del panel, lo cierra
 - la página de looks enseña la paleta de los looks de colores fijos; Enter lo pone

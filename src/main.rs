@@ -13,6 +13,7 @@
 //!   (editando: ←→ lo cambian, Enter o Esc listo) · Esc cerrar
 //!   clic en ‹ › o la rueda del mouse también cambian el valor
 //!   `machaca` otra vez (o clic fuera) cierra
+//!   `machaca PÁGINA` abre directo en esa (machaca wallpaper); ahí Esc cierra
 //!
 //! Los submenús son páginas del panel (QuickSettings.sh pagina NOMBRE).
 //! Lo que se lee y se cambia lo hace `QuickSettings.sh estado|pagina|hacer`:
@@ -20,6 +21,7 @@
 
 mod app;
 mod estado;
+mod help;
 mod ui;
 
 use std::path::PathBuf;
@@ -49,7 +51,7 @@ fn main() {
         s
     };
     let _ = std::fs::write(pidfile(), std::process::id().to_string());
-    let r = app::run(sigs);
+    let r = app::run(sigs, std::env::args().nth(1));
     let _ = std::fs::remove_file(pidfile());
     if let Err(e) = r {
         eprintln!("machaca: {e}");

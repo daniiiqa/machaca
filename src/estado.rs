@@ -79,6 +79,28 @@ fn hex(s: &str) -> Option<(u8, u8, u8)> {
     Some(((n >> 16) as u8, (n >> 8) as u8, n as u8))
 }
 
+/// Los colores de muestra de una paleta (hypr/paletas/<p>.toml); la del
+/// wallpaper, con los que sacó wallust del que está puesto.
+fn muestra_paleta(p: &str) -> Vec<(u8, u8, u8)> {
+    const MUESTRA: [&str; 7] = ["background", "color4", "color12", "color11", "color9", "color2", "foreground"];
+    let t: toml::Table = std::fs::read_to_string(home().join(format!(".config/hypr/paletas/{p}.toml"))).ok().and_then(|s| s.parse().ok()).unwrap_or_default();
+    let c = t.get("colors").and_then(|v| v.as_table());
+    if c.and_then(|c| c.get("from")).and_then(|v| v.as_str()) == Some("palette") {
+        return MUESTRA.iter().filter_map(|k| c?.get(*k)?.as_str().and_then(hex)).collect();
+    }
+    // del wallpaper: lo que dejó wallust ($color4 = rgb(rrggbb))
+    let w = std::fs::read_to_string(home().join(".config/hypr/wallust/wallust-hyprland.conf")).unwrap_or_default();
+    MUESTRA
+        .iter()
+        .filter_map(|k| {
+            let l = w.lines().find(|l| l.starts_with(&format!("${k} ")) || l.starts_with(&format!("${k}=")))?;
+            let v = l.split("rgb(").nth(1)?.trim_end_matches(')');
+            hex(&format!("#{v}"))
+        })
+        .collect()
+}
+
+/// Los diseños (los looks: la forma), con la muestra de su paleta.
 pub fn looks(es: bool) -> Vec<LookInfo> {
     let dir = home().join(".config/hypr/looks");
     let lena = Command::new(home().join(".local/bin/lena")).arg("list").output();
@@ -99,17 +121,40 @@ pub fn looks(es: bool) -> Vec<LookInfo> {
         .map(|nombre| {
             let t: toml::Table = std::fs::read_to_string(dir.join(&nombre).join("look.toml")).ok().and_then(|s| s.parse().ok()).unwrap_or_default();
             let about = t.get("about").and_then(|a| a.get(lang)).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let mut muestra = Vec::new();
-            if let Some(c) = t.get("colors").and_then(|v| v.as_table()) {
-                for k in ["background", "color4", "color12", "color11", "color9", "color2", "foreground"] {
-                    if let Some(rgb) = c.get(k).and_then(|v| v.as_str()).and_then(hex) {
-                        muestra.push(rgb);
-                    }
-                }
-            }
+            let muestra = t.get("paleta").and_then(|v| v.as_str()).map(muestra_paleta).unwrap_or_default();
             LookInfo { nombre, about, muestra }
         })
         .collect()
+}
+
+/// Lo que dice un script de discada en `lista`: (nombre, descripción).
+fn lista(script: &str) -> Vec<(String, String)> {
+    Command::new(scripts().join(script))
+        .arg("lista")
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|l| {
+                    let mut p = l.split('\t');
+                    Some((p.next()?.to_string(), p.next().unwrap_or("").to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Las paletas (la primera: «la de cada diseño»), con su muestra.
+pub fn paletas() -> Vec<LookInfo> {
+    lista("Paleta.sh").into_iter().map(|(nombre, about)| LookInfo { muestra: if nombre == "look" { Vec::new() } else { muestra_paleta(&nombre) }, nombre, about }).collect()
+}
+
+pub fn usos() -> Vec<(String, String)> {
+    lista("Uso.sh")
+}
+
+pub fn combos() -> Vec<(String, String)> {
+    lista("Combo.sh")
 }
 
 // ─── los renglones del panel ────────────────────────────────────────────────
@@ -170,7 +215,13 @@ pub fn columnas(e: &Estado) -> [Vec<Seccion>; 2] {
     let es = e.es();
     let l = |a: &str, b: &str| if es { a.to_string() } else { b.to_string() };
 
-    let mut ap = vec![abre("look", "look".into(), Abre::Looks, e.get("look").unwrap_or("?"))];
+    let mut ap = vec![abre("look", l("diseño", "design"), Abre::Looks, e.get("look").unwrap_or("?"))];
+    // la forma de uso (barra, anillos…): aparte del look
+    // las combinaciones guardadas: diseño · paleta · uso (hypr/combos)
+    ap.extend(opcion(e, "combo", l("combinación", "combination")));
+    // los colores (hypr/paletas), aparte de la forma del look
+    ap.extend(opcion(e, "paleta", l("paleta", "palette")));
+    ap.extend(opcion(e, "uso", l("forma de uso", "way of use")));
     // el fondo: imagen o maceta (su página, con las opciones de maceta); sin maceta, el selector directo
     match e.label("fondo") {
         Some(f) => ap.push(abre("wallpaper", "wallpaper".into(), Abre::Pagina("wallpaper".into()), f)),

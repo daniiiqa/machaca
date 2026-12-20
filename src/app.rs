@@ -3,7 +3,7 @@
 //! va a `QuickSettings.sh hacer …`; lo que se abre cierra el panel primero.
 
 use crate::estado::{self, Abre, Entrada, Estado, Renglon, Sub, Tipo, columnas, herramientas, looks};
-use crate::ui::{self, Donde, Hit, Pagina, Ui, Zona, renglones};
+use crate::ui::{self, ApCosa, Donde, Hit, Pagina, Ui, Zona, renglones};
 use disco::look::Look;
 use disco::paint::Painter;
 use smithay_client_toolkit::reexports::calloop::EventLoop;
@@ -22,7 +22,7 @@ use smithay_client_toolkit::{
     seat::{
         Capability, SeatHandler, SeatState,
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
-        pointer::{PointerEvent, PointerEventKind, PointerHandler, cursor_shape::CursorShapeManager},
+        pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler, cursor_shape::CursorShapeManager},
     },
     shell::{
         WaylandSurface,
@@ -43,6 +43,7 @@ const ESPERA: Duration = Duration::from_millis(1500);
 /// La barra (tamaño de letra) se aplica cuando dejas de moverla.
 const BARRA: Duration = Duration::from_millis(450);
 const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Fase {
@@ -67,6 +68,8 @@ struct App {
     qh: QueueHandle<App>,
     shapes: Option<CursorShapeManager>,
     pointer: Option<wl_pointer::WlPointer>,
+    /// lo que lleva el trackpad sin completar un renglón
+    resto: f64,
     shape_dev: Option<WpCursorShapeDeviceV1>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
 
@@ -93,6 +96,8 @@ struct App {
     /// lo que se lanza al cerrar (ya sin el panel en pantalla)
     luego: Option<Vec<String>>,
     exit: bool,
+    /// Se abrió directo en una página: al salir de ella se cierra todo.
+    directo: bool,
 }
 
 /// `QuickSettings.sh <args>` suelto, sin esperarlo.
@@ -138,8 +143,16 @@ impl App {
         match a {
             Abre::Looks => {
                 self.ui.pagina = Pagina::Looks;
-                let actual = self.ui.estado.get("look").unwrap_or("").to_string();
-                self.ui.look_idx = self.ui.looks.iter().position(|l| l.nombre == actual).unwrap_or(0);
+                // lo de ahora en cada columna (se lee al abrir: cambia desde otros lados)
+                self.ui.paletas = estado::paletas();
+                self.ui.usos = estado::usos();
+                self.ui.combos = estado::combos();
+                let e = &self.ui.estado;
+                let (look, paleta, uso) = (e.get("look").unwrap_or("").to_string(), e.get("paleta").unwrap_or("").to_string(), e.get("uso").unwrap_or("").to_string());
+                self.ui.ap_idx[0] = self.ui.looks.iter().position(|l| l.nombre == look).unwrap_or(0);
+                self.ui.ap_idx[1] = self.ui.paletas.iter().position(|l| l.nombre == paleta).unwrap_or(0);
+                self.ui.ap_idx[2] = self.ui.usos.iter().position(|u| u.0 == uso).unwrap_or(0);
+                self.ui.ap_col = 0;
                 self.ui.editando = false;
                 self.redraw();
             }
@@ -155,6 +168,9 @@ impl App {
     }
 
     fn volver(&mut self) {
+        if self.directo {
+            return self.cerrar();
+        }
         self.ui.pagina = Pagina::Panel;
         self.ui.sub = None;
         self.ui.editando = false;
@@ -306,13 +322,56 @@ impl App {
         }
     }
 
-    fn aplicar_look(&mut self, i: usize) {
-        let Some(l) = self.ui.looks.get(i) else { return };
-        if Some(l.nombre.as_str()) == self.ui.estado.get("look") {
-            return self.volver();
+    /// Enter o clic en la página de apariencia: poner el diseño, la paleta, la
+    /// forma de uso o la combinación (el panel se cierra y el script la pone);
+    /// «guardar» guarda lo de ahora como combinación y se queda en la página.
+    fn aplicar(&mut self, c: usize, i: usize) {
+        let s = |x: &str| estado::scripts().join(x).to_string_lossy().into_owned();
+        let e = &self.ui.estado;
+        match c {
+            0 => {
+                let Some(l) = self.ui.looks.get(i) else { return };
+                if Some(l.nombre.as_str()) == e.get("look") {
+                    return self.volver();
+                }
+                let n = l.nombre.clone();
+                self.cerrar_y(vec![s("LookSwitch.sh"), n]);
+            }
+            1 => {
+                let Some(p) = self.ui.paletas.get(i) else { return };
+                if Some(p.nombre.as_str()) == e.get("paleta") {
+                    return self.volver();
+                }
+                let n = p.nombre.clone();
+                self.cerrar_y(vec![s("Paleta.sh"), n]);
+            }
+            _ => {
+                let Some((cosa, n, _)) = self.ui.col_uso().get(i).cloned() else { return };
+                match cosa {
+                    ApCosa::Uso if Some(n.as_str()) == e.get("uso") => self.volver(),
+                    ApCosa::Uso => self.cerrar_y(vec![s("Uso.sh"), n]),
+                    ApCosa::Combo if Some(n.as_str()) == e.get("combo") => self.volver(),
+                    ApCosa::Combo => self.cerrar_y(vec![s("Combo.sh"), n]),
+                    ApCosa::Guardar => {
+                        // el nombre: diseño-paleta-uso (sin lo que es «el de siempre»)
+                        let mut partes = vec![e.get("look").unwrap_or("mia").to_string()];
+                        if let Some(p) = e.get("paleta").filter(|p| *p != "look") {
+                            partes.push(p.to_string());
+                        }
+                        if let Some(u) = e.get("uso").filter(|u| *u != "barra") {
+                            partes.push(u.to_string());
+                        }
+                        let nombre = partes.join("-");
+                        let _ = Command::new(s("Combo.sh")).args(["guardar", &nombre]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                        self.ui.combos = estado::combos();
+                        if let Some(k) = self.ui.col_uso().iter().position(|x| x.0 == ApCosa::Combo && x.1 == nombre) {
+                            self.ui.ap_idx[2] = k;
+                        }
+                        self.redraw();
+                    }
+                }
+            }
         }
-        let s = estado::scripts().join("LookSwitch.sh").to_string_lossy().into_owned();
-        self.cerrar_y(vec![s, l.nombre.clone()]);
     }
 
     fn llega(&mut self, m: Llega) {
@@ -355,6 +414,14 @@ impl App {
     // ─── teclado ────────────────────────────────────────────────────────────
 
     fn key(&mut self, k: Keysym) {
+        if self.ui.help.open {
+            self.ui.help.sym(k);
+            return self.redraw();
+        }
+        if matches!(k, Keysym::question | Keysym::F1) {
+            self.ui.help.show();
+            return self.redraw();
+        }
         // editando un valor: ←→ lo cambian; Enter o Esc terminan (en los botones,
         // Enter aplica el marcado); ↑↓ terminan y siguen
         if self.ui.editando
@@ -404,6 +471,12 @@ impl App {
                     Zona::Col(c) => self.activar(Donde::Panel(c, idx)),
                     Zona::Herr => self.herramienta(idx),
                 };
+            }
+            // las columnas caben enteras: una página es hasta el extremo
+            Keysym::Home | Keysym::g | Keysym::Page_Up => self.ui.idx = 0,
+            Keysym::End | Keysym::G | Keysym::Page_Down => {
+                let n = if let Zona::Col(c) = zona { n_col(c) } else { n_herr };
+                self.ui.idx = n.saturating_sub(1);
             }
             Keysym::Down | Keysym::j => match zona {
                 Zona::Col(c) if idx + 1 < n_col(c) => self.ui.idx += 1,
@@ -458,8 +531,8 @@ impl App {
             return self.volver();
         }
         // en dos columnas, dónde empieza la segunda
-        let filas = ui::renglones_pagina(&self.ui.estado);
-        let corte = if ui::dos_columnas(sub, filas) { corte(sub, filas) } else { n };
+        let filas = ui::renglones_pagina(&self.ui.estado, Some(sub));
+        let corte = if ui::dos_columnas(sub, filas) { ui::corte(sub, filas) } else { n };
         let i = self.ui.sub_idx;
         self.ui.sub_idx = match k {
             Keysym::Escape | Keysym::BackSpace => return self.volver(),
@@ -472,8 +545,12 @@ impl App {
                 }
                 return self.activar(d);
             }
-            Keysym::Down | Keysym::j => (i + 1) % n,
-            Keysym::Up | Keysym::k => (i + n - 1) % n,
+            Keysym::Home | Keysym::g => 0,
+            Keysym::End | Keysym::G => n - 1,
+            Keysym::Page_Up => i.saturating_sub(filas),
+            Keysym::Page_Down => (i + filas).min(n - 1),
+            Keysym::Down | Keysym::j => (i + 1).min(n - 1),
+            Keysym::Up | Keysym::k => i.saturating_sub(1),
             Keysym::Right | Keysym::l | Keysym::Tab if i < corte && corte < n => (i + corte).min(n - 1),
             Keysym::Left | Keysym::h if i >= corte => i - corte,
             _ => return,
@@ -482,20 +559,26 @@ impl App {
     }
 
     fn key_looks(&mut self, k: Keysym) {
-        let n = self.ui.looks.len();
-        if n == 0 {
-            return self.volver();
-        }
-        let i = self.ui.look_idx;
-        self.ui.look_idx = match k {
+        let c = self.ui.ap_col;
+        let n = self.ui.ap_len(c);
+        let i = self.ui.ap_idx[c];
+        // los que se ven de esta columna
+        let pagina = self.areas.iter().filter(|a| matches!(a.hit, Hit::Ap(x, _) if x == c)).count().max(1);
+        match k {
+            Keysym::Home | Keysym::g => self.ui.ap_idx[c] = 0,
+            Keysym::End | Keysym::G => self.ui.ap_idx[c] = n.saturating_sub(1),
+            Keysym::Page_Up => self.ui.ap_idx[c] = i.saturating_sub(pagina),
+            Keysym::Page_Down => self.ui.ap_idx[c] = (i + pagina).min(n.saturating_sub(1)),
             Keysym::Escape | Keysym::BackSpace => return self.volver(),
-            Keysym::Return | Keysym::KP_Enter | Keysym::space => return self.aplicar_look(i),
-            Keysym::Down | Keysym::j => (i + 1) % n,
-            Keysym::Up | Keysym::k => (i + n - 1) % n,
-            Keysym::Right | Keysym::l => (i + 9).min(n - 1),
-            Keysym::Left | Keysym::h => i.saturating_sub(9),
+            Keysym::Return | Keysym::KP_Enter | Keysym::space => return self.aplicar(c, i),
+            Keysym::Down | Keysym::j if n > 0 => self.ui.ap_idx[c] = (i + 1).min(n - 1),
+            Keysym::Up | Keysym::k if n > 0 => self.ui.ap_idx[c] = i.saturating_sub(1),
+            Keysym::Right | Keysym::l | Keysym::Tab => self.ui.ap_col = (c + 1) % 3,
+            Keysym::Left | Keysym::h | Keysym::ISO_Left_Tab => self.ui.ap_col = (c + 2) % 3,
             _ => return,
-        };
+        }
+        let c = self.ui.ap_col;
+        self.ui.ap_idx[c] = self.ui.ap_idx[c].min(self.ui.ap_len(c).saturating_sub(1));
         self.redraw();
     }
 
@@ -526,7 +609,10 @@ impl App {
     }
 
     fn motion(&mut self, x: f32, y: f32) {
-        let antes = (self.ui.zona, self.ui.idx, self.ui.look_idx, self.ui.sub_idx);
+        if self.ui.help.open {
+            return;
+        }
+        let antes = (self.ui.zona, self.ui.idx, self.ui.ap_col, self.ui.ap_idx, self.ui.sub_idx);
         let panel = self.ui.pagina == Pagina::Panel;
         match self.hit(x, y) {
             Some(Hit::Renglon(Donde::Panel(c, i)) | Hit::Menos(Donde::Panel(c, i)) | Hit::Mas(Donde::Panel(c, i))) if panel => {
@@ -538,16 +624,24 @@ impl App {
                 self.ui.zona = Zona::Herr;
                 self.ui.idx = i;
             }
-            Some(Hit::Look(i)) => self.ui.look_idx = i,
+            Some(Hit::Ap(c, i)) => {
+                self.ui.ap_col = c;
+                self.ui.ap_idx[c] = i;
+            }
             _ => {}
         }
-        if antes != (self.ui.zona, self.ui.idx, self.ui.look_idx, self.ui.sub_idx) {
+        if antes != (self.ui.zona, self.ui.idx, self.ui.ap_col, self.ui.ap_idx, self.ui.sub_idx) {
             self.ui.editando = false;
             self.redraw();
         }
     }
 
     fn click(&mut self, x: f32, y: f32) {
+        // con la ayuda abierta, cualquier clic la cierra
+        if self.ui.help.open {
+            self.ui.help.open = false;
+            return self.redraw();
+        }
         if !self.dentro(x, y) {
             return self.cerrar();
         }
@@ -569,13 +663,17 @@ impl App {
                 self.redraw();
             }
             Some(Hit::Herr(i)) => self.herramienta(i),
-            Some(Hit::Look(i)) => self.aplicar_look(i),
+            Some(Hit::Ap(c, i)) => self.aplicar(c, i),
             Some(Hit::Volver) => self.volver(),
             _ => {}
         }
     }
 
     fn rueda(&mut self, x: f32, y: f32, d: i32) {
+        if self.ui.help.open {
+            self.ui.help.wheel(-d as isize);
+            return self.redraw();
+        }
         match self.hit(x, y) {
             Some(Hit::Renglon(w) | Hit::Menos(w) | Hit::Mas(w)) if self.ui.pagina != Pagina::Looks && self.editable(w) => self.cambiar(w, d),
             _ => {}
@@ -824,7 +922,7 @@ fn ppm(data: &[u8]) -> Option<Pixmap> {
 
 // ─── arrancar ───────────────────────────────────────────────────────────────
 
-pub fn run(sigs: libc::sigset_t) -> Result<(), String> {
+pub fn run(sigs: libc::sigset_t, pagina: Option<String>) -> Result<(), String> {
     let estado0 = Estado::leer();
     if estado0.v.is_empty() {
         return Err("QuickSettings.sh estado no dijo nada (¿discada actualizado?)".into());
@@ -902,11 +1000,12 @@ pub fn run(sigs: libc::sigset_t) -> Result<(), String> {
         qh: qh.clone(),
         shapes,
         pointer: None,
+        resto: 0.0,
         shape_dev: None,
         keyboard: None,
         look: Look::load("machaca"),
         painter,
-        ui: Ui { estado: estado0, looks: looks0, pagina: Pagina::Panel, zona: Zona::Col(0), idx: 0, look_idx: 0, sub: None, sub_idx: 0, boton: 0, editando: false },
+        ui: Ui { help: Default::default(), estado: estado0, looks: looks0, pagina: Pagina::Panel, zona: Zona::Col(0), idx: 0, ap_col: 0, ap_idx: [0; 3], paletas: Vec::new(), usos: Vec::new(), combos: Vec::new(), sub: None, sub_idx: 0, boton: 0, editando: false },
         miniatura: None,
         areas: Vec::new(),
         caja: (0.0, 0.0, 0.0, 0.0),
@@ -923,7 +1022,17 @@ pub fn run(sigs: libc::sigset_t) -> Result<(), String> {
         recargar: None,
         luego: None,
         exit: false,
+        directo: false,
     };
+    // una página que no existe (o vacía): el panel de siempre
+    if let Some(p) = pagina {
+        let sub = Sub::leer(&p);
+        if !sub.entradas.is_empty() {
+            app.ui.sub = Some(sub);
+            app.ui.pagina = Pagina::Sub;
+            app.directo = true;
+        }
+    }
 
     let surface = app.compositor.create_surface(&qh);
     let layer = app.layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("machaca"), None);
@@ -1063,6 +1172,31 @@ impl SeatHandler for App {
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 }
 
+/// Un renglón de trackpad, en lo que Wayland le llama distancia (un diente de
+/// la rueda es 15).
+const RENGLON: f64 = 15.0;
+
+/// Los renglones que avanza la rueda o el trackpad; lo que no completa uno se
+/// junta en `resto` para el siguiente.
+fn pasos(resto: &mut f64, v: &AxisScroll) -> i32 {
+    // la rueda llega en ciento veinteavos de diente (`discrete` ya no se manda)
+    let d = if v.value120 != 0 {
+        v.value120 as f64 / 120.0
+    } else if v.discrete != 0 {
+        v.discrete as f64
+    } else {
+        v.absolute / RENGLON
+    };
+    // al cambiar de dirección no se arrastra lo de antes
+    if *resto * d < 0.0 {
+        *resto = 0.0;
+    }
+    *resto += d;
+    let n = resto.trunc();
+    *resto -= n;
+    n as i32
+}
+
 impl PointerHandler for App {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         if matches!(self.fase, Fase::Cerrando(_)) {
@@ -1079,8 +1213,10 @@ impl PointerHandler for App {
                 }
                 PointerEventKind::Motion { .. } => self.motion(x, y),
                 PointerEventKind::Press { button: BTN_LEFT, .. } => self.click(x, y),
+                // el derecho regresa, como Esc
+                PointerEventKind::Press { button: BTN_RIGHT, .. } => self.key(Keysym::Escape),
                 PointerEventKind::Axis { vertical, .. } => {
-                    let d = if vertical.discrete != 0 { vertical.discrete } else { vertical.absolute.signum() as i32 };
+                    let d = pasos(&mut self.resto, &vertical);
                     if d != 0 {
                         // rueda hacia arriba = más
                         self.rueda(x, y, -d.signum());
@@ -1138,17 +1274,4 @@ fn blur_prendido() -> bool {
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .is_some_and(|s| s.contains("\"bool\": true") || s.contains("\"int\": 1"))
     })
-}
-
-/// En una página a dos columnas: el índice de la primera entrada de la segunda.
-fn corte(sub: &Sub, filas: usize) -> usize {
-    let mut y = 0;
-    for (i, e) in sub.entradas.iter().enumerate() {
-        let alto = if matches!(e, Entrada::Botones { opts, .. } if opts.len() > 1) { 2 } else { 1 };
-        if y + alto > filas {
-            return i;
-        }
-        y += alto;
-    }
-    sub.entradas.len()
 }
